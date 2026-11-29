@@ -55,6 +55,7 @@ python -m imgsearch search "/sdcard/Pictures/query.jpg" -k 12
 | 变量 | 说明 |
 | --- | --- |
 | `IMGSEARCH_IMAGE_DIRS` | 图片文件夹，可多个。`index` 不带目录参数时使用 |
+| `IMGSEARCH_EXCLUDE_DIRS` | 建索引时跳过的目录，支持通配符 |
 | `IMGSEARCH_INDEX_DIR` | 默认索引目录 |
 | `IMGSEARCH_MODEL_DIR` | CLIP 模型目录 |
 | `IMGSEARCH_THREADS` | onnxruntime CPU 线程数 |
@@ -77,6 +78,46 @@ IMGSEARCH_IMAGE_DIRS=/sdcard/我的 图片
 
 `.env` 中的相对路径（包括 `IMGSEARCH_INDEX_DIR`）以 `.env` 所在目录为基准解析。
 
+### 排除目录（可选）
+
+`IMGSEARCH_EXCLUDE_DIRS` 用来跳过不需要索引的目录。匹配到目录后，整个子树都不扫描。
+
+| 写法 | 匹配对象 |
+| --- | --- |
+| `/storage/emulated/0/Pictures/.thumbnails` | 绝对路径精确匹配 |
+| `/storage/emulated/0/Android/data/*/cache` | 绝对路径通配 |
+| `Pictures/cache*` | 相对每个图片根目录的路径 |
+| `*/Screenshots` | 相对路径通配，`*` 可跨 `/`，即任意层级 |
+| `.thumbnails`、`cache` | 不含 `/` 时，匹配任意层级下的同名目录 |
+
+- 支持 `*` 和 `?` 通配符；`*` 可匹配任意字符（包括 `/`），`?` 匹配单个字符。
+- 这里的相对规则以**图片根目录**为基准，不是以 `.env` 所在目录为基准。
+- 绝对路径支持 `~`，`/sdcard` 等符号链接会先归一化，因此和 `/storage/emulated/0/...` 等效。
+- 大小写行为跟随平台：Termux/Linux 区分大小写，Windows 不区分。
+- 以 `.` 开头的隐藏目录本来就默认跳过，例如 `.thumbnails`；该配置主要用于非隐藏目录，
+  或用来把排除规则显式写清楚。
+- 排除后重新运行 `index`，旧索引中这些目录下的路径会自动清理，不需要 `--rebuild`。
+
+```env
+# 绝对路径
+IMGSEARCH_EXCLUDE_DIRS=/storage/emulated/0/Pictures/.thumbnails
+
+# 任意层级的 Screenshots 目录
+IMGSEARCH_EXCLUDE_DIRS=*/Screenshots
+
+# 图片根目录下的 cache 及其子目录
+IMGSEARCH_EXCLUDE_DIRS=Pictures/cache*
+
+# 只写名字：排除任意层级同名目录
+IMGSEARCH_EXCLUDE_DIRS=.thumbnails
+
+# 多个规则：分隔符与 IMGSEARCH_IMAGE_DIRS 相同
+IMGSEARCH_EXCLUDE_DIRS=*/Screenshots,*/cache
+# 或重复写多行（规则里含逗号等分隔符时推荐）
+# IMGSEARCH_EXCLUDE_DIRS=Pictures/我的 缓存
+# IMGSEARCH_EXCLUDE_DIRS=*/Screenshots
+```
+
 默认索引目录：
 
 - 单目录：`indexes/<目录名>`；
@@ -90,11 +131,14 @@ IMGSEARCH_IMAGE_DIRS=/sdcard/我的 图片
 
 ```text
 python -m imgsearch index [图片文件夹 ...] [-o 索引目录] [--rebuild] [--no-model]
-    [--batch 8] [--checkpoint-every 1000] [--checkpoint-seconds 120] [--threads N]
+    [--exclude-dir 模式] [--batch 8] [--checkpoint-every 1000]
+    [--checkpoint-seconds 120] [--threads N]
 ```
 
 - 不传目录：使用 `.env` 中的 `IMGSEARCH_IMAGE_DIRS`。
 - 传目录：本次索引同步这些目录；不再出现在列表中的旧目录会从图库移除。
+- `--exclude-dir` 可重复，和 `.env` 的 `IMGSEARCH_EXCLUDE_DIRS` 合并生效；
+  即使显式传了图片目录，配置中的排除规则仍然有效。通配符需要加引号，避免被 shell 展开。
 - 按 `大小 + 修改时间` 复用旧记录；新增/修改文件先算内容 SHA-256。
 - **数据库已有相同 SHA-256 时，只新增路径引用，不打开图片、不计算 dHash、不跑 CLIP。**
 - 本次扫描内的重复文件也只解码/推理一次。
@@ -192,6 +236,10 @@ v2 会增加内容哈希读取；重复图片、重复目录、重复文件的�
 - **证书错误**：下载使用 `certifi` 证书链（随 Python 环境安装）。
 - **HEIC/AVIF 打不开**：自动调用 `ffmpeg` 解码；请确保 `ffmpeg` 在 PATH 中。
 - **近似重复阈值**：默认汉明距离 6。想更严格用 `--max-distance 2`，更宽松用 10。
+- **如何排除缩略图/缓存目录**：配置 `IMGSEARCH_EXCLUDE_DIRS`，例如
+  `IMGSEARCH_EXCLUDE_DIRS=*/Screenshots` 或 `IMGSEARCH_EXCLUDE_DIRS=*/cache`。
+  `.thumbnails` 这类以 `.` 开头的隐藏目录默认已经跳过。排除后重新运行 `index`，
+  旧索引中对应路径会自动清理。
 - **索引位置**：默认在运行目录的 `indexes/`；图片文件夹本身不会被写入任何文件。
 - **只想找 dHash 完全一致的图片**：`--max-distance 0`。注意这是感知哈希，不是文件内容
   hash；相同内容文件已自动合并为同一结果的多个路径。

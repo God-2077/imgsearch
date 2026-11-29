@@ -135,6 +135,9 @@ EOF
 IMGSEARCH_IMAGE_DIRS=/sdcard/DCIM/Camera
 IMGSEARCH_IMAGE_DIRS=/sdcard/Pictures
 IMGSEARCH_INDEX_DIR=indexes/library
+# 可选：跳过缩略图/缓存等目录（隐藏目录默认已跳过）
+# IMGSEARCH_EXCLUDE_DIRS=*/Screenshots
+# IMGSEARCH_EXCLUDE_DIRS=*/cache
 ```
 
 之后不需要每次传目录：

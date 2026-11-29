@@ -9,10 +9,12 @@ from typing import Optional
 
 ENV_FILENAME = ".env"
 IMAGE_DIRS_VAR = "IMGSEARCH_IMAGE_DIRS"
+EXCLUDE_DIRS_VAR = "IMGSEARCH_EXCLUDE_DIRS"
 INDEX_DIR_VAR = "IMGSEARCH_INDEX_DIR"
+MULTI_VALUE_VARS = {IMAGE_DIRS_VAR, EXCLUDE_DIRS_VAR}
 
 _ENV_FILE: Optional[Path] = None
-_ENV_IMAGE_DIRS: Optional[list[str]] = None
+_ENV_LISTS: dict[str, list[str]] = {}
 
 
 def load_dotenv(path: Optional[Path] = None) -> Optional[Path]:
@@ -22,9 +24,9 @@ def load_dotenv(path: Optional[Path] = None) -> Optional[Path]:
     ``IMGSEARCH_ENV_FILE``; otherwise ``.env`` in the current directory is used.
     Returns the loaded file or None.
     """
-    global _ENV_FILE, _ENV_IMAGE_DIRS
+    global _ENV_FILE
 
-    _ENV_IMAGE_DIRS = None
+    _ENV_LISTS.clear()
 
     if path is None:
         explicit = os.environ.get("IMGSEARCH_ENV_FILE")
@@ -55,13 +57,13 @@ def load_dotenv(path: Optional[Path] = None) -> Optional[Path]:
         values.setdefault(key, []).append(parsed)
 
     for key, items in values.items():
-        if key == IMAGE_DIRS_VAR:
+        if key in MULTI_VALUE_VARS:
             if key in os.environ:
                 continue
             if len(items) > 1:
                 # Repeated lines are treated as atomic paths, so separators in
                 # a path name do not split it accidentally.
-                _ENV_IMAGE_DIRS = items[:]
+                _ENV_LISTS[key] = items[:]
                 os.environ[key] = "\n".join(items)
             else:
                 os.environ[key] = items[0]
@@ -83,26 +85,9 @@ def image_dirs() -> list[Path]:
     Termux/Linux/macOS, ``;`` on Windows), commas, or newlines.  Relative paths
     are resolved against the directory containing the loaded .env file.
     """
-    raw = os.environ.get(IMAGE_DIRS_VAR, "").strip()
-    if not raw:
-        return []
-
-    entries: list[str] = []
-    if _ENV_IMAGE_DIRS is not None:
-        # Repeated lines in .env are atomic entries (may contain separators).
-        entries = [item.strip() for item in _ENV_IMAGE_DIRS if item.strip()]
-    else:
-        separator_class = re.escape(os.pathsep + ",")
-        for line in raw.replace("\r", "").split("\n"):
-            entries.extend(
-                part.strip()
-                for part in re.split(f"[{separator_class}]", line)
-                if part.strip()
-            )
-
     directories: list[Path] = []
     seen: set[str] = set()
-    for entry in entries:
+    for entry in _env_entries(IMAGE_DIRS_VAR):
         resolved = _resolve(entry)
         key = os.path.normcase(str(resolved))
         if key in seen:
@@ -110,6 +95,29 @@ def image_dirs() -> list[Path]:
         seen.add(key)
         directories.append(resolved)
     return directories
+
+
+def exclude_dirs() -> list[str]:
+    """Directory rules configured in ``IMGSEARCH_EXCLUDE_DIRS``.
+
+    Entries use the same separators as ``IMGSEARCH_IMAGE_DIRS``.  Wildcard
+    characters are preserved: absolute rules match absolute paths, rules with
+    ``/`` match paths relative to each image root, and bare names match
+    directories at any depth.  ``~`` is expanded here; the indexer resolves
+    absolute paths and applies the rules.
+    """
+    rules: list[str] = []
+    seen: set[str] = set()
+    for entry in _env_entries(EXCLUDE_DIRS_VAR):
+        rule = os.path.expanduser(entry)
+        if not rule:
+            continue
+        key = os.path.normcase(rule)
+        if key in seen:
+            continue
+        seen.add(key)
+        rules.append(rule)
+    return rules
 
 
 def index_dir() -> Optional[Path]:
@@ -126,6 +134,28 @@ def env_int(name: str, default: int) -> int:
         return int(os.environ.get(name, "").strip())
     except (TypeError, ValueError):
         return default
+
+
+def _env_entries(name: str) -> list[str]:
+    """Split a multi-value environment variable into stripped entries."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return []
+
+    atomic = _ENV_LISTS.get(name)
+    if atomic is not None:
+        # Repeated lines in .env are atomic entries (may contain separators).
+        return [item.strip() for item in atomic if item.strip()]
+
+    separator_class = re.escape(os.pathsep + ",")
+    entries: list[str] = []
+    for line in raw.replace("\r", "").split("\n"):
+        entries.extend(
+            part.strip()
+            for part in re.split(f"[{separator_class}]", line)
+            if part.strip()
+        )
+    return entries
 
 
 def _resolve(value: str) -> Path:

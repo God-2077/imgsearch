@@ -75,6 +75,7 @@ def _cmd_index(args: argparse.Namespace) -> int:
             out = Path("indexes") / "library"
 
     batch_size = args.batch or config.env_int("IMGSEARCH_BATCH", 8)
+    exclude_dirs = [*config.exclude_dirs(), *(args.exclude_dir or [])]
     stats = build_index(
         folders,
         out,
@@ -85,6 +86,7 @@ def _cmd_index(args: argparse.Namespace) -> int:
         checkpoint_seconds=args.checkpoint_seconds,
         threads=args.threads,
         model_dir=args.model_dir,
+        exclude_dirs=exclude_dirs,
         log=print,
     )
     _save_last_index(stats.index_dir)
@@ -112,6 +114,9 @@ def _cmd_index(args: argparse.Namespace) -> int:
         )
     print(f"耗时 {stats.seconds:.1f}s，处理 {rate:.1f} 张/秒，向量维度 {stats.dim}")
     print("图片目录: " + ", ".join(str(root) for root in stats.roots))
+    if stats.exclude_dirs:
+        print("排除规则: " + ", ".join(stats.exclude_dirs))
+        print(f"命中排除规则目录: {stats.skipped_dirs}")
     print(f"索引位置: {stats.index_dir}")
     print(f"嵌入模型: {stats.embedder}")
     if stats.failed_paths:
@@ -261,6 +266,11 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print("图片根目录:")
     for root in index.roots:
         print(f"  - {root}")
+    excluded = _meta_list(manifest.get("exclude_dirs"))
+    if excluded:
+        print("排除规则:")
+        for item in excluded:
+            print(f"  - {item}")
     print(f"唯一图片: {index.image_count}")
     print(f"路径数量: {index.count}")
     print(f"嵌入模型: {embedder} (维度 {index.dim})")
@@ -308,6 +318,14 @@ def _build_parser() -> argparse.ArgumentParser:
     index.add_argument("--checkpoint-seconds", type=float, default=120.0, help="落盘最小间隔秒数")
     index.add_argument("--threads", type=int, help="onnxruntime CPU 线程数")
     index.add_argument("--model-dir", type=Path, help="模型存放目录")
+    index.add_argument(
+        "--exclude-dir",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="跳过匹配的目录，可重复；支持 * ? 通配符（需加引号），"
+        "也可在 .env 设置 IMGSEARCH_EXCLUDE_DIRS",
+    )
 
     search_parser = subparsers.add_parser("search", help="用一张图片搜索相似图片")
     search_parser.add_argument("query", type=Path, help="查询图片路径")
@@ -370,6 +388,18 @@ def _default_report_path(query: Path) -> Path:
     safe = re.sub(r"[^\w\-.]+", "_", query.stem, flags=re.UNICODE)[:40] or "query"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return Path("reports") / f"search_{safe}_{stamp}.html"
+
+
+def _meta_list(value: Optional[str]) -> list[str]:
+    if not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed]
 
 
 def _read_config() -> dict:

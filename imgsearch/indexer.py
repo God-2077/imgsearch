@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable, Optional
 
 import numpy as np
@@ -73,11 +74,13 @@ class BuildStats:
     vector_failed: int = 0
     total_paths: int = 0
     total_images: int = 0
+    skipped_dirs: int = 0
     seconds: float = 0.0
     index_dir: Optional[Path] = None
     embedder: str = DHASH_ONLY
     dim: int = 0
     roots: list[Path] = field(default_factory=list)
+    exclude_dirs: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -283,23 +286,151 @@ class _DecodedUnit:
     is_new: bool
 
 
+@dataclass
+class _ExcludeMatcher:
+    exact_absolute: set[str] = field(default_factory=set)
+    glob_absolute: list[str] = field(default_factory=list)
+    exact_relative: set[str] = field(default_factory=set)
+    glob_relative: list[str] = field(default_factory=list)
+    exact_names: set[str] = field(default_factory=set)
+    glob_names: list[str] = field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        return bool(
+            self.exact_absolute
+            or self.glob_absolute
+            or self.exact_relative
+            or self.glob_relative
+            or self.exact_names
+            or self.glob_names
+        )
+
+    def covers_root(self, root: Path) -> bool:
+        """Return True when *root* itself or one of its ancestors is excluded."""
+        if self.matches(root, root):
+            return True
+        root_key = _normal_path(root)
+        for excluded in self.exact_absolute:
+            if root_key == excluded or root_key.startswith(excluded + os.sep):
+                return True
+        if self.glob_absolute:
+            for ancestor in root.parents:
+                if any(
+                    fnmatch.fnmatch(ancestor.as_posix(), pattern)
+                    for pattern in self.glob_absolute
+                ):
+                    return True
+        return False
+
+    def matches(self, path: Path, root: Path) -> bool:
+        """Return True when *path* (a directory) matches an exclude rule."""
+        if not self:
+            return False
+        path = Path(path)
+        name = path.name
+
+        if self.exact_absolute and _normal_path(path) in self.exact_absolute:
+            return True
+        if self.glob_absolute and any(
+            fnmatch.fnmatch(path.as_posix(), pattern)
+            for pattern in self.glob_absolute
+        ):
+            return True
+
+        try:
+            relative = path.relative_to(root).as_posix()
+        except ValueError:
+            relative = ""
+        if self.exact_relative and os.path.normcase(relative) in self.exact_relative:
+            return True
+        if self.glob_relative and any(
+            fnmatch.fnmatch(relative, pattern)
+            or fnmatch.fnmatch("/" + relative, pattern)
+            or fnmatch.fnmatch(name, pattern)
+            for pattern in self.glob_relative
+        ):
+            return True
+        if self.exact_names and os.path.normcase(name) in self.exact_names:
+            return True
+        return bool(
+            self.glob_names
+            and any(fnmatch.fnmatch(name, pattern) for pattern in self.glob_names)
+        )
+
+
+def _prepare_excludes(entries: Iterable[str | Path]) -> _ExcludeMatcher:
+    matcher = _ExcludeMatcher()
+    for entry in entries:
+        text = os.path.expanduser(str(entry).strip())
+        if not text:
+            continue
+        if os.sep != "/":
+            text = text.replace(os.sep, "/")
+        has_glob = any(char in text for char in "*?[")
+
+        if os.path.isabs(text):
+            if has_glob:
+                matcher.glob_absolute.append(_normalize_pattern(text))
+            else:
+                matcher.exact_absolute.add(_normal_path(Path(text)))
+            continue
+
+        relative = PurePosixPath(text).as_posix()
+        if relative in {"", "."}:
+            continue
+        if "/" in relative:
+            if has_glob:
+                matcher.glob_relative.append(relative)
+            else:
+                matcher.exact_relative.add(os.path.normcase(relative))
+        elif has_glob:
+            matcher.glob_names.append(relative)
+        else:
+            matcher.exact_names.add(os.path.normcase(relative))
+    return matcher
+
+
+def _normalize_pattern(pattern: str) -> str:
+    """Resolve symlinks in the fixed prefix while keeping wildcards intact."""
+    try:
+        resolved = Path(pattern).expanduser().resolve()
+    except (OSError, RuntimeError):
+        resolved = Path(pattern).expanduser()
+    return resolved.as_posix()
+
+
+def _normal_path(path: Path) -> str:
+    try:
+        resolved = path.expanduser().resolve()
+    except (OSError, RuntimeError):
+        resolved = path.expanduser().absolute()
+    return os.path.normcase(str(resolved))
+
+
 def scan_folders(
-    root_entries: Iterable[tuple[int, Path]], exclude_dirs: Iterable[Path]
-) -> dict[tuple[int, str], tuple[int, int]]:
-    excluded = {
-        os.path.normcase(str(Path(item).resolve())) for item in exclude_dirs
-    }
+    root_entries: Iterable[tuple[int, Path]],
+    excludes: _ExcludeMatcher,
+    prune_dirs: Iterable[Path] = (),
+) -> tuple[dict[tuple[int, str], tuple[int, int]], int]:
     found: dict[tuple[int, str], tuple[int, int]] = {}
+    pruned = {_normal_path(Path(item)) for item in prune_dirs}
+    skipped_dirs = 0
 
     for root_id, root in root_entries:
         root = Path(root)
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [
-                name
-                for name in dirnames
-                if not name.startswith(".")
-                and os.path.normcase(str(Path(dirpath, name).resolve())) not in excluded
-            ]
+            kept: list[str] = []
+            for name in dirnames:
+                if name.startswith("."):
+                    continue
+                path = Path(dirpath, name)
+                if pruned and _normal_path(path) in pruned:
+                    continue
+                if excludes.matches(path, root):
+                    skipped_dirs += 1
+                    continue
+                kept.append(name)
+            dirnames[:] = kept
             for name in filenames:
                 path = Path(dirpath, name)
                 if path.suffix.lower() not in decoder.ALL_EXTS:
@@ -310,7 +441,7 @@ def scan_folders(
                     continue
                 rel = path.relative_to(root).as_posix()
                 found[(root_id, rel)] = (int(stat.st_size), int(stat.st_mtime_ns))
-    return found
+    return found, skipped_dirs
 
 
 def file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -336,6 +467,7 @@ def build_index(
     checkpoint_seconds: float = 120.0,
     threads: Optional[int] = None,
     model_dir: Optional[Path] = None,
+    exclude_dirs: Iterable[str | Path] = (),
     log: Callable[[str], None] = print,
 ) -> BuildStats:
     started = time.monotonic()
@@ -352,6 +484,26 @@ def build_index(
     for root in roots:
         if root == index_dir:
             raise ValueError(f"索引目录不能与图片目录相同: {root}")
+
+    if isinstance(exclude_dirs, (str, Path)):
+        exclude_entries = [exclude_dirs]
+    else:
+        exclude_entries = list(exclude_dirs)
+    exclude_rules = [
+        str(item).strip() for item in exclude_entries if str(item).strip()
+    ]
+    excludes = _prepare_excludes(exclude_rules)
+    active_roots: list[Path] = []
+    for root in roots:
+        if excludes.covers_root(root):
+            log(f"提示: 图片目录 {root} 命中排除规则，已跳过")
+        else:
+            active_roots.append(root)
+    if not active_roots:
+        raise ValueError(
+            "所有图片目录都被排除规则跳过，请检查 IMGSEARCH_EXCLUDE_DIRS 或 --exclude-dir"
+        )
+    roots = active_roots
     index_dir.mkdir(parents=True, exist_ok=True)
 
     if (index_dir / INDEX_FILE).is_file():
@@ -392,8 +544,10 @@ def build_index(
         root_paths = {root_id: root for root_id, root in root_entries}
         configured_set = set(configured_ids)
 
-        scan = scan_folders(root_entries, [index_dir])
+        scan, skipped_dirs = scan_folders(root_entries, excludes, [index_dir])
         log(f"扫描到 {len(scan)} 个候选文件（{len(roots)} 个目录）")
+        if exclude_rules:
+            log(f"排除规则 {len(exclude_rules)} 条，命中目录 {skipped_dirs} 个")
 
         old_rows = conn.execute(
             "SELECT root_id, rel, size, mtime_ns FROM paths"
@@ -759,6 +913,7 @@ def build_index(
         _set_meta(conn, "dhash_bits", "64")
         _set_meta(conn, "embedder_name", embedder_name)
         _set_meta(conn, "dim", str(dim))
+        _set_meta(conn, "exclude_dirs", json.dumps(exclude_rules, ensure_ascii=False))
         conn.commit()
 
         try:
@@ -784,11 +939,13 @@ def build_index(
             vector_failed=vector_failed,
             total_paths=int(total_paths),
             total_images=int(total_images),
+            skipped_dirs=skipped_dirs,
             seconds=time.monotonic() - started,
             index_dir=index_dir,
             embedder=embedder_name if dim else DHASH_ONLY,
             dim=dim,
             roots=roots,
+            exclude_dirs=exclude_rules,
         )
         return stats
     finally:
