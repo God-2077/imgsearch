@@ -129,17 +129,38 @@ EOF
 
 ## 日常使用
 
-```bash
-# 建索引（可中断，重跑续建）
-.venv/bin/python -m imgsearch index "/sdcard/DCIM/Camera"
+推荐在项目根目录建一个 `.env`（参考 `.env.example`），把常用图库都配进去：
 
-# 搜索并打开 HTML 报告
+```env
+IMGSEARCH_IMAGE_DIRS=/sdcard/DCIM/Camera
+IMGSEARCH_IMAGE_DIRS=/sdcard/Pictures
+IMGSEARCH_INDEX_DIR=indexes/library
+```
+
+之后不需要每次传目录：
+
+```bash
+# 建索引 / 增量更新（可中断，重跑续建；自动读取 .env）
+.venv/bin/python -m imgsearch index
+
+# 搜索并打开 HTML 报告（自动使用上次索引）
 .venv/bin/python -m imgsearch search "/sdcard/DCIM/Camera/xxx.jpg" -k 12
 
-# 无模型、纯 pHash 模式
-.venv/bin/python -m imgsearch index "/sdcard/DCIM/Camera" --no-model
+# 查看图库：根目录、唯一图片数、路径数、失败数
+.venv/bin/python -m imgsearch info
+
+# 无模型、纯 dHash 模式；已有 CLIP 向量会保留，之后可补算
+.venv/bin/python -m imgsearch index --no-model
 .venv/bin/python -m imgsearch search "/sdcard/DCIM/Camera/xxx.jpg" --mode hash
 ```
+
+也可以临时指定目录（本次同步的目录集合会替换图库中的旧目录）：
+
+```bash
+.venv/bin/python -m imgsearch index "/sdcard/DCIM/Camera" "/sdcard/Pictures"
+```
+
+v1 的 `index.npz` 不再读取，第一次升级后需要重新跑一次 `index` 生成 `index.db`。
 
 Termux 访问共享存储需要先执行一次：
 

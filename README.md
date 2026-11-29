@@ -1,18 +1,19 @@
-# imgsearch — 本地以图搜图（CLIP 语义 + pHash 去重）
+# imgsearch — 本地以图搜图（CLIP 语义 + dHash 去重）
 
 纯 CPU、可离线运行的本地图片相似搜索工具：
 
-- 传入图片文件夹，建立增量索引，再传入一张图片搜索。
-- **CLIP ViT-B/32（int8 ONNX）** 提供语义相似度；**dHash** 聚合近似重复图片。
-- 内置 HTML 结果页（缩略图 + 分数 + 重复合并），点击可打开原图。
+- 通过 `.env` 配置**一个或多个图片文件夹**，统一建立一个图库。
+- 以文件内容 **SHA-256** 作为图片唯一身份，同一内容只计算一次 CLIP 和 dHash；
+  多个文件路径引用同一张图片。
+- **CLIP ViT-B/32（int8 ONNX）** 提供语义相似度；**64 位 dHash** 聚合同图副本和近似重复图片。
+- 索引保存为 SQLite 数据库，支持中断续建、增量更新、跨目录去重。
+- 内置 HTML 结果页（缩略图 + 分数 + 副本/重复合并），点击可打开原图。
 - 不依赖 torch/transformers/faiss；只需 `onnxruntime`、`numpy`、`Pillow`。
 - 支持 HEIC/AVIF 等 Pillow 不支持的格式（自动调用本机 `ffmpeg` 解码）。
-- 建立索引可中断，重跑自动续建；仅处理新增/修改/删除的文件。
-- 10 万张以内使用 numpy 暴力检索即可，单次查询通常 < 1 秒。
 
 ## 安装
 
-```powershell
+```bash
 pip install -r requirements.txt
 ```
 
@@ -20,43 +21,89 @@ pip install -r requirements.txt
 CLIP int8 模型到 `models/clip-vit-base-patch32/`，之后完全离线。
 也可以手动执行：
 
-```powershell
+```bash
 python -m imgsearch download
 ```
 
-> 若无法联网：用 `index --no-model` / `search --mode hash` 使用纯 pHash 模式，
-> 只找近似重复，不做语义搜索。
+> 若无法联网：用 `index --no-model` / `search --mode hash` 使用纯 dHash 模式，
+> 只找同图和近似重复，不做语义搜索。
 
 ## 快速开始
 
-```powershell
-# 1. 建立索引（默认输出到 indexes/<文件夹名>）
-python -m imgsearch index "D:\photos"
+```bash
+# 1. 配置图片目录
+cp .env.example .env
+# 编辑 .env，例如：
+# IMGSEARCH_IMAGE_DIRS=/sdcard/DCIM/Camera:/sdcard/Pictures
 
-# 2. 搜索（自动使用上一次的索引）并打开 HTML 报告
-python -m imgsearch search "D:\query.jpg" -k 12
+# 2. 建立/更新索引（不带目录参数时读取 .env）
+python -m imgsearch index
 
-# 3. 指定索引、只看语义结果、不自动开浏览器
-python -m imgsearch search "D:\query.jpg" -i indexes\photos --mode clip --no-open
+# 3. 搜索（自动使用上次的索引）并打开 HTML 报告
+python -m imgsearch search "/sdcard/Pictures/query.jpg" -k 12
 ```
 
-搜索时会记住最近使用的索引（`%USERPROFILE%\.imgsearch\config.json`），
-报告默认写入 `reports/search_<图片名>_<时间戳>.html`。
+搜索时会记住最近使用的索引（`~/.imgsearch/config.json`），报告默认写入
+`reports/search_<图片名>_<时间戳>.html`。索引选择顺序：
+`-i` > `.env` 的 `IMGSEARCH_INDEX_DIR` > 上次使用的索引。
+
+## .env 配置
+
+程序启动时读取**当前目录**的 `.env`；也可以用 `IMGSEARCH_ENV_FILE` 指定其他文件。
+已存在的系统环境变量优先，`.env` 不会覆盖它们。
+
+| 变量 | 说明 |
+| --- | --- |
+| `IMGSEARCH_IMAGE_DIRS` | 图片文件夹，可多个。`index` 不带目录参数时使用 |
+| `IMGSEARCH_INDEX_DIR` | 默认索引目录 |
+| `IMGSEARCH_MODEL_DIR` | CLIP 模型目录 |
+| `IMGSEARCH_THREADS` | onnxruntime CPU 线程数 |
+| `IMGSEARCH_BATCH` | 推理批大小 |
+| `IMGSEARCH_ENV_FILE` | 指定要加载的 `.env` 路径 |
+
+多个目录的分隔方式（任选）：
+
+```env
+# 1. 平台路径分隔符：Termux/Linux/macOS 用 :，Windows 用 ;
+IMGSEARCH_IMAGE_DIRS=/sdcard/DCIM/Camera:/sdcard/Pictures
+
+# 2. 逗号
+IMGSEARCH_IMAGE_DIRS=/sdcard/DCIM/Camera,/sdcard/Pictures
+
+# 3. 重复写多行（路径里有逗号、冒号时推荐）
+IMGSEARCH_IMAGE_DIRS=/sdcard/DCIM/Camera
+IMGSEARCH_IMAGE_DIRS=/sdcard/我的 图片
+```
+
+`.env` 中的相对路径（包括 `IMGSEARCH_INDEX_DIR`）以 `.env` 所在目录为基准解析。
+
+默认索引目录：
+
+- 单目录：`indexes/<目录名>`；
+- 多目录：`indexes/library`；
+- 设置了 `IMGSEARCH_INDEX_DIR` 时优先使用它；
+- `index -o <目录>` 优先级最高。
 
 ## 命令说明
 
 ### index
 
 ```text
-python -m imgsearch index <图片文件夹> [-o 索引目录] [--rebuild] [--no-model]
+python -m imgsearch index [图片文件夹 ...] [-o 索引目录] [--rebuild] [--no-model]
     [--batch 8] [--checkpoint-every 1000] [--checkpoint-seconds 120] [--threads N]
 ```
 
-- 默认索引目录为 `indexes/<文件夹名>`。
-- 按 `大小 + 修改时间` 复用旧向量，只处理新增/修改的文件，自动剔除已删除文件。
-- 每批自动落盘；中断后再次执行同一命令会从断点继续。
-- `--rebuild` 全量重建；`--no-model` 只建 pHash 索引。
-- 损坏或无法解码的文件记录到 `<索引目录>/failures.json`，不影响其他图片。
+- 不传目录：使用 `.env` 中的 `IMGSEARCH_IMAGE_DIRS`。
+- 传目录：本次索引同步这些目录；不再出现在列表中的旧目录会从图库移除。
+- 按 `大小 + 修改时间` 复用旧记录；新增/修改文件先算内容 SHA-256。
+- **数据库已有相同 SHA-256 时，只新增路径引用，不打开图片、不计算 dHash、不跑 CLIP。**
+- 本次扫描内的重复文件也只解码/推理一次。
+- 每批自动提交；中断后再次执行同一命令会从断点继续。
+- `--rebuild` 清空数据库全量重建。
+- `--no-model` 只给新图片建 dHash；已有 CLIP 向量会保留，之后不加该参数运行会自动补算。
+- 损坏或无法解码的文件记录到数据库 `failures` 表，并导出 `failures.json`；
+  不影响其他图片，`info` 可查看数量。
+- 搜索、索引过程中会把重复命中数量打印出来，便于确认优化是否生效。
 
 ### search
 
@@ -66,32 +113,56 @@ python -m imgsearch search <查询图片> [-i 索引目录] [-k 12]
     [--exclude-self] [--json] [--report 路径] [--no-report] [--no-open]
 ```
 
-- `combined`（默认）：CLIP 余弦排序，再用 dHash 汉明距离聚合同一图片的重复/变体。
-- `clip`：纯语义相似，不做重复合并。
-- `hash`：纯 pHash 检索，无需模型，适合找原图、压缩件、缩略图、轻微改色。
-- 查询图本身在索引中时默认会命中自身，用 `--exclude-self` 排除。
-- `--json` 输出机器可读结果（模型下载/警告走 stderr，不污染 JSON）。
+- `combined`（默认）：CLIP 余弦排序，再用 dHash 汉明距离聚合近似重复。
+- `clip`：纯语义相似。
+- `hash`：纯 dHash 检索，无需模型，适合找原图、压缩件、缩略图、轻微改色。
+- 结果按**唯一内容**聚合：同一文件的多个副本显示为一张卡片，并列出所有路径。
+- dHash 聚类合并的近似图片显示为「近似重复」，仍只占一个结果位。
+- 查询图本身在索引中时默认会命中自身，用 `--exclude-self` 排除（只排除该路径；
+  如果同一内容还有别的副本，副本仍会出现）。
+- `--json` 输出机器可读结果（模型下载/警告走 stderr，不污染 JSON）。每条结果包含
+  `path`（代表路径）、`paths`（全部同内容副本）、`dups`（近似重复路径）和 `dup_count`。
 
 ### info / download
 
-```powershell
-python -m imgsearch info -i indexes\photos   # 索引数量、模型、更新时间、失败数
+```bash
+python -m imgsearch info -i indexes/library   # 根目录、唯一图片数、路径数、模型、失败数
 python -m imgsearch download --force          # 校验/重新下载模型
 ```
 
+## 数据模型
+
+索引目录中是单个 SQLite 文件 `index.db`：
+
+```text
+roots    (id, path)                         图片根目录
+images   (content_hash, dhash, vector, ...) 唯一图片：SHA-256 主键，向量/dHash 只存一份
+paths    (root_id, rel, size, mtime_ns, content_hash)
+                                            文件路径，引用 images
+failures (root_id, rel, error, updated_at)  无法读取/解码的文件
+meta     (key, value)                       版本、模型、时间等
+```
+
+索引结束时会把失败明细导出为 `failures.json`，方便直接查看。
+
+- `content_hash` 是**文件字节的 SHA-256**，用于跨路径、跨目录去重。
+- `dhash` 是 64 位感知哈希，只用于搜索时的近似重复聚类；不同压缩/尺寸的同图会得到不同
+  SHA-256，但 dHash 通常仍能聚合。
+- 删除文件只删除 `paths` 记录；没有任何路径引用的 `images` 记录会在索引结束时清理。
+
 ## 原理
 
-1. **向量化**：图片解码为 RGB，CLIP 标准预处理（短边缩放 + 中心裁剪 224×224 +
-   归一化），经 ONNX vision encoder 得到 512 维 `image_embeds`，L2 归一化后存盘。
-2. **索引**：`index.npz` 保存向量、相对路径、大小、mtime 和 64 位 dHash；
-   `manifest.json` 保存根目录、模型版本、维度等。写入采用临时文件 + 原子替换。
-3. **查询**：`vectors @ query` 得到余弦相似度，取候选池后按 dHash 汉明距离 ≤ 阈值
-   聚簇，每个簇保留分数最高的代表图，并标记“近似重复 ×N”。
-4. **报告**：缩略图以 base64 内嵌到单个 HTML 文件，不依赖服务器或网络。
+1. **身份与去重**：扫描路径；新增/修改文件计算 SHA-256。已存在的 hash 直接复用向量。
+2. **向量化**：新图片解码为 RGB，CLIP 标准预处理（短边缩放 + 中心裁剪 224×224 +
+   归一化），经 ONNX vision encoder 得到 512 维向量，L2 归一化后存入 `images.vector`。
+3. **索引**：SQLite 事务分批提交；写入采用 `meta` + 表结构，天然支持断点续建。
+4. **查询**：按唯一图片计算 `vectors @ query` 余弦相似度，取候选池后按 dHash 汉明距离
+   ≤ 阈值聚簇，每个簇保留分数最高的图片，并合并同内容副本和近似重复路径。
+5. **报告**：缩略图以 base64 内嵌到单个 HTML 文件，不依赖服务器或网络。
 
 ## 性能参考
 
-在 i7-10700（8 核 16 线程，无 GPU，6GB 内存）实测：
+在 i7-10700（8 核 16 线程，无 GPU，6GB 内存）实测（v1 单目录数据）：
 
 | 项目 | 结果 |
 | --- | --- |
@@ -101,10 +172,18 @@ python -m imgsearch download --force          # 校验/重新下载模型
 | 1 万张建索引 | 约 6 分钟 |
 | 10 万张建索引 | 约 1 小时，向量占内存约 205 MB |
 
+v2 会增加内容哈希读取；重复图片、重复目录、重复文件的收益通常远大于这部分开销。
 可通过 `--batch 16` 提高吞吐（内存充足时），`--threads` 限制 CPU 线程数。
 
 ## 常见问题
 
+- **`.env` 没生效**：确认在 `.env` 所在目录运行，或设置
+  `IMGSEARCH_ENV_FILE=/path/to/.env`；shell 中已存在的同名环境变量优先级更高。
+- **图片目录暂时不可用**：`index` 会在扫描前报错并保留旧索引，不会误删记录；
+  恢复挂载或从 `.env` 移除该目录后再运行。
+- **旧索引怎么迁移**：v1 的 `index.npz` 不再读取。重新运行 `python -m imgsearch index`
+  会建立 v2 的 `index.db`，旧文件可手动删除。首次需要重新计算一次 hash（已有 dHash/CLIP
+  不会从旧文件导入）。
 - **模型下载失败**：程序依次尝试 `hf-mirror.com` 与 `huggingface.co`，每个源重试 3 次，
   支持断点续传。也可手动下载
   `Xenova/clip-vit-base-patch32` 的 `onnx/vision_model_quantized.onnx`，
@@ -114,6 +193,8 @@ python -m imgsearch download --force          # 校验/重新下载模型
 - **HEIC/AVIF 打不开**：自动调用 `ffmpeg` 解码；请确保 `ffmpeg` 在 PATH 中。
 - **近似重复阈值**：默认汉明距离 6。想更严格用 `--max-distance 2`，更宽松用 10。
 - **索引位置**：默认在运行目录的 `indexes/`；图片文件夹本身不会被写入任何文件。
+- **只想找 dHash 完全一致的图片**：`--max-distance 0`。注意这是感知哈希，不是文件内容
+  hash；相同内容文件已自动合并为同一结果的多个路径。
 - **视频**：当前只索引图片。如需视频抽帧搜索，可基于 `ffmpeg` 扩展 `decoder.py`。
 
 ## 目录结构
@@ -121,13 +202,15 @@ python -m imgsearch download --force          # 校验/重新下载模型
 ```text
 imgsearch/
   __main__.py   CLI：download / index / search / info
+  config.py     .env 与多目录配置
   embedder.py   CLIP ONNX 嵌入、dHash、模型下载（hf-mirror 优先）
   decoder.py    Pillow 解码 + ffmpeg 回退
-  indexer.py    扫描、增量建库、断点续建、原子落盘
-  searcher.py   余弦检索、pHash 聚簇合并
+  indexer.py    SQLite 图库、内容 hash 去重、增量/断点建库
+  searcher.py   余弦检索、dHash 聚簇合并、路径引用
   report.py     自包含 HTML 结果页
 requirements.txt
-models/         模型缓存（自动创建）
-indexes/        默认索引目录（自动创建）
-reports/        默认 HTML 报告目录（自动创建）
+.env.example     配置示例
+models/          模型缓存（自动创建）
+indexes/         默认索引目录（自动创建，单个 index.db）
+reports/         默认 HTML 报告目录（自动创建）
 ```

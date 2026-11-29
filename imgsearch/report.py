@@ -12,9 +12,9 @@ from . import decoder
 from .searcher import Hit
 
 MODE_LABELS = {
-    "combined": "CLIP 语义 + pHash 去重",
+    "combined": "CLIP 语义 + dHash 去重",
     "clip": "CLIP 语义",
-    "hash": "pHash 近似重复",
+    "hash": "dHash 近似重复",
 }
 
 CSS = """
@@ -51,6 +51,7 @@ h1 { font-size: 21px; margin: 0 0 8px; font-weight: 600; }
 .stats { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 9px; font-size: 11px; color: #9aa3b2; }
 .stats b { color: #e6e8ee; font-size: 13px; font-weight: 600; }
 .badge { color: #ffb454; }
+.badge.copy { color: #63d19e; }
 .bar { height: 4px; background: #242936; border-radius: 2px; margin-top: 9px; overflow: hidden; }
 .bar i { display: block; height: 100%; background: linear-gradient(90deg, #3f78ff, #7c5cff); }
 .dups { margin-top: 8px; font-size: 11px; color: #7f8899; line-height: 1.5; }
@@ -65,6 +66,7 @@ def write_report(
     *,
     mode: str,
     index_count: int,
+    image_count: int,
     elapsed: float,
     out_path: Path,
 ) -> Path:
@@ -93,11 +95,13 @@ def write_report(
         "<h1>以图搜图结果</h1>"
         f'<div class="sub">查询图片：<b>{html.escape(query_path.name)}</b><br>'
         f"模式：<b>{html.escape(MODE_LABELS.get(mode, mode))}</b> · "
-        f"索引：<b>{index_count}</b> 张 · "
+        f"唯一图片：<b>{image_count}</b> · "
+        f"路径：<b>{index_count}</b> · "
         f"耗时：<b>{elapsed:.2f}s</b> · 命中：<b>{len(hits)}</b></div>"
         "</div></header>"
         f'<div class="grid">{cards}</div>'
-        "<footer>点击卡片用系统默认程序打开原图；近似重复按 dHash 汉明距离聚类。</footer>"
+        "<footer>点击卡片用系统默认程序打开原图；同图副本按内容 hash 合并，"
+        "近似重复按 dHash 汉明距离聚类。</footer>"
         "</body></html>"
     )
     out_path.write_text(body, encoding="utf-8")
@@ -105,7 +109,7 @@ def write_report(
 
 
 def _card_html(rank: int, hit: Hit, mode: str) -> str:
-    thumb = _thumb_uri(hit.path, 260)
+    thumb = _thumb_uri_any(hit.paths or [hit.path], 260)
     image = (
         f'<img src="{thumb}" alt="" loading="lazy">'
         if thumb
@@ -113,7 +117,11 @@ def _card_html(rank: int, hit: Hit, mode: str) -> str:
              'justify-content:center;color:#5d6575;font-size:12px">缩略图生成失败</div>'
     )
     try:
-        uri = hit.path.resolve().as_uri()
+        link_path = next((item for item in hit.paths if item.is_file()), hit.path)
+    except OSError:
+        link_path = hit.path
+    try:
+        uri = link_path.resolve().as_uri()
     except ValueError:
         uri = ""
 
@@ -127,20 +135,34 @@ def _card_html(rank: int, hit: Hit, mode: str) -> str:
         if hit.distance is not None:
             metric += f" · 距离 <b>{hit.distance}</b>"
 
-    dup_badge = (
-        f'<span class="badge">近似重复 ×{hit.dup_count}</span>'
-        if hit.dup_count > 1
-        else ""
-    )
-    dups = ""
+    exact_copies = max(1, len(hit.paths))
+    near_dups = max(0, hit.dup_count - exact_copies)
+    badges: list[str] = []
+    if exact_copies > 1:
+        badges.append(f'<span class="badge copy">同图副本 ×{exact_copies}</span>')
+    if near_dups:
+        badges.append(f'<span class="badge">近似重复 ×{near_dups}</span>')
+    dup_badge = " ".join(badges)
+
+    dup_lines: list[str] = []
+    if exact_copies > 1:
+        names = ", ".join(html.escape(Path(item).name) for item in hit.paths[1:4])
+        suffix = " ..." if exact_copies > 4 else ""
+        dup_lines.append(f"同图副本：{names}{suffix}")
     if hit.dups:
         names = ", ".join(html.escape(Path(item).name) for item in hit.dups[:3])
-        dups = f'<div class="dups">合并重复：{names}</div>'
+        suffix = " ..." if len(hit.dups) > 3 else ""
+        dup_lines.append(f"近似重复：{names}{suffix}")
+    dups = (
+        '<div class="dups">' + "<br>".join(dup_lines) + "</div>"
+        if dup_lines
+        else ""
+    )
     directory = Path(hit.rel).parent.as_posix()
     directory = "" if directory == "." else directory + "/"
 
     return (
-        f'<a class="card" href="{html.escape(uri)}" title="{html.escape(str(hit.path))}">'
+        f'<a class="card" href="{html.escape(uri)}" title="{html.escape(str(link_path))}">'
         f'<div class="thumb"><span class="rank">#{rank}</span>{image}</div>'
         '<div class="meta">'
         f'<div class="name">{html.escape(hit.path.name)}</div>'
@@ -150,6 +172,14 @@ def _card_html(rank: int, hit: Hit, mode: str) -> str:
         f"{dups}"
         "</div></a>"
     )
+
+
+def _thumb_uri_any(paths: list[Path], max_side: int) -> Optional[str]:
+    for path in paths:
+        thumb = _thumb_uri(path, max_side)
+        if thumb:
+            return thumb
+    return None
 
 
 def _thumb_uri(path: Path, max_side: int) -> Optional[str]:

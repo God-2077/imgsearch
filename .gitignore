@@ -16,6 +16,9 @@ models/
 indexes/
 reports/
 
+# 本地配置（图片目录等）
+.env
+
 # 本地测试数据
 test_img/
 picsum_images.zip

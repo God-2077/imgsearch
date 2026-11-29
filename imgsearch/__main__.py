@@ -13,17 +13,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from . import __version__, decoder
+from . import __version__, config, decoder
 from .embedder import ClipEmbedder, dhash_image, ensure_model
-from .indexer import DHASH_ONLY, ImageIndex, build_index
+from .indexer import DHASH_ONLY, ImageIndex, build_index, count_failures
 from .report import MODE_LABELS, write_report
-from .searcher import query_relative_path, search
+from .searcher import search
 
 CONFIG_PATH = Path.home() / ".imgsearch" / "config.json"
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     _configure_console()
+    config.load_dotenv()
     parser = _build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "command", None):
@@ -54,32 +55,71 @@ def _cmd_download(args: argparse.Namespace) -> int:
 
 
 def _cmd_index(args: argparse.Namespace) -> int:
-    folder = Path(args.folder)
-    out = Path(args.out) if args.out else Path("indexes") / folder.name
+    folders = [Path(item) for item in args.folders]
+    if not folders:
+        folders = config.image_dirs()
+    if not folders:
+        print(
+            "错误: 没有指定图片文件夹。请在 .env 中设置 IMGSEARCH_IMAGE_DIRS，"
+            "或直接传入目录。",
+            file=sys.stderr,
+        )
+        return 2
+
+    out = Path(args.out) if args.out else config.index_dir()
+    if out is None:
+        if len(folders) == 1:
+            name = Path(folders[0]).expanduser().resolve().name or "library"
+            out = Path("indexes") / name
+        else:
+            out = Path("indexes") / "library"
+
+    batch_size = args.batch or config.env_int("IMGSEARCH_BATCH", 8)
     stats = build_index(
-        folder,
+        folders,
         out,
         rebuild=args.rebuild,
         no_model=args.no_model,
-        batch_size=args.batch,
+        batch_size=batch_size,
         checkpoint_every=args.checkpoint_every,
         checkpoint_seconds=args.checkpoint_seconds,
         threads=args.threads,
+        model_dir=args.model_dir,
         log=print,
     )
     _save_last_index(stats.index_dir)
-    processed = stats.added + stats.updated
+    processed = stats.new_paths + stats.updated_paths
     rate = processed / stats.seconds if stats.seconds > 0 else 0.0
     print(
-        f"索引完成: 总数 {stats.total} "
-        f"(新增 {stats.added}, 更新 {stats.updated}, 删除 {stats.removed}, "
-        f"复用 {stats.reused}, 失败 {stats.failed})"
+        f"索引完成: 唯一图片 {stats.total_images}（本次新增 {stats.added_images}），"
+        f"路径 {stats.total_paths}"
     )
+    print(
+        f"路径变化: 新增 {stats.new_paths}, 更新 {stats.updated_paths}, "
+        f"删除 {stats.removed_paths}, 复用 {stats.reused_paths}"
+    )
+    print(
+        f"其中 {stats.linked_paths} 个新/变更路径复用已有 hash 或同批重复，"
+        "跳过图片解码、dHash 与 CLIP 计算"
+    )
+    if stats.vector_backfilled:
+        print(f"补算 CLIP 向量: {stats.vector_backfilled} 张唯一图片")
+    if stats.vector_failed:
+        print(
+            f"警告: {stats.vector_failed} 张图片的 CLIP 推理失败，已保留 dHash，"
+            "可重新运行 index 重试",
+            file=sys.stderr,
+        )
     print(f"耗时 {stats.seconds:.1f}s，处理 {rate:.1f} 张/秒，向量维度 {stats.dim}")
+    print("图片目录: " + ", ".join(str(root) for root in stats.roots))
     print(f"索引位置: {stats.index_dir}")
     print(f"嵌入模型: {stats.embedder}")
-    if stats.failed:
-        print(f"失败明细: {Path(stats.index_dir) / 'failures.json'}", file=sys.stderr)
+    if stats.failed_paths:
+        print(
+            f"失败记录: {stats.failed_paths} 条 -> "
+            f"{Path(stats.index_dir) / 'failures.json'}",
+            file=sys.stderr,
+        )
     print(f'搜索示例: python -m imgsearch search "<查询图片>" -i "{stats.index_dir}"')
     return 0
 
@@ -96,19 +136,26 @@ def _cmd_search(args: argparse.Namespace) -> int:
         return 2
 
     started = time.monotonic()
-    query_rel = query_relative_path(index, query_path)
-    exclude_rel = query_rel if args.exclude_self else None
+    query_key = index.locate(query_path)
+    exclude_key = query_key if args.exclude_self else None
 
     mode = args.mode
     embedder: Optional[ClipEmbedder] = None
     if mode in {"combined", "clip"}:
-        if index.dim == 0:
+        if index.dim == 0 or not bool(index.has_vector.any()):
             if mode == "clip":
-                print("错误: 索引不含 CLIP 向量，请重建索引或使用 --mode hash", file=sys.stderr)
+                print("错误: 索引不含可用的 CLIP 向量，请重建索引或使用 --mode hash", file=sys.stderr)
                 return 2
-            print("提示: 索引不含 CLIP 向量，自动切换为 hash 模式", file=sys.stderr)
+            print("提示: 索引不含可用的 CLIP 向量，自动切换为 hash 模式", file=sys.stderr)
             mode = "hash"
         else:
+            missing_vectors = index.image_count - int(index.has_vector.sum())
+            if missing_vectors:
+                print(
+                    f"提示: {missing_vectors} 张唯一图片缺少 CLIP 向量，已跳过；"
+                    "运行 index 可补算",
+                    file=sys.stderr,
+                )
             try:
                 embedder = ClipEmbedder(
                     model_dir=args.model_dir,
@@ -140,7 +187,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
             top_k=args.top,
             max_distance=args.max_distance,
             min_score=args.min_score,
-            exclude_rel=exclude_rel,
+            exclude_key=exclude_key,
         )
     except ValueError as exc:
         print(f"错误: {exc}", file=sys.stderr)
@@ -155,6 +202,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
             hits,
             mode=mode,
             index_count=index.count,
+            image_count=index.image_count,
             elapsed=elapsed,
             out_path=report_path,
         )
@@ -163,9 +211,11 @@ def _cmd_search(args: argparse.Namespace) -> int:
         payload = {
             "query": str(query_path.resolve()),
             "index": str(index.index_dir),
-            "root": str(index.root),
+            "root": str(index.roots[0]) if index.roots else None,
+            "roots": [str(root) for root in index.roots],
             "mode": mode,
             "count": index.count,
+            "image_count": index.image_count,
             "elapsed_ms": round(elapsed * 1000, 2),
             "results": [
                 {
@@ -175,6 +225,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
                     "score": None if hit.score is None else round(hit.score, 6),
                     "distance": hit.distance,
                     "dup_count": hit.dup_count,
+                    "paths": [str(item) for item in hit.paths],
                     "dups": hit.dups,
                 }
                 for rank, hit in enumerate(hits, 1)
@@ -188,10 +239,9 @@ def _cmd_search(args: argparse.Namespace) -> int:
         if report_path is not None:
             print(f"\nHTML 报告: {report_path.resolve()}")
         if (
-            query_rel is not None
+            query_key is not None
             and not args.exclude_self
-            and hits
-            and hits[0].rel == query_rel
+            and any(index.path_for_key(query_key) in hit.paths for hit in hits)
         ):
             print("提示: 查询图片本身在索引中，如需排除自身请加 --exclude-self", file=sys.stderr)
 
@@ -205,28 +255,33 @@ def _cmd_info(args: argparse.Namespace) -> int:
     if index_dir is None:
         return 2
     index = ImageIndex.load(index_dir)
-    manifest = index.manifest
-    embedder = manifest.get("embedder", {})
+    manifest = index.meta
+    embedder = manifest.get("embedder_name", DHASH_ONLY)
     print(f"索引目录: {index.index_dir}")
-    print(f"图片根目录: {index.root}")
-    print(f"图片数量: {index.count}")
-    print(f"嵌入模型: {embedder.get('name', DHASH_ONLY)} (维度 {index.dim})")
+    print("图片根目录:")
+    for root in index.roots:
+        print(f"  - {root}")
+    print(f"唯一图片: {index.image_count}")
+    print(f"路径数量: {index.count}")
+    print(f"嵌入模型: {embedder} (维度 {index.dim})")
+    if index.dim:
+        missing = int((~index.has_vector).sum())
+        if missing:
+            print(f"缺少 CLIP 向量: {missing} 张（运行 index 可补算）")
     print(f"创建时间: {manifest.get('created', '-')}")
     print(f"更新时间: {manifest.get('updated', '-')}")
-    failures = Path(index.index_dir) / "failures.json"
-    if failures.is_file():
-        try:
-            count = len(json.loads(failures.read_text(encoding="utf-8")))
-            print(f"失败记录: {count} 条 -> {failures}")
-        except Exception:
-            print(f"失败记录: {failures}")
+    failures = count_failures(index.index_dir)
+    if failures:
+        details = index.index_dir / "failures.json"
+        suffix = f" -> {details}" if details.is_file() else ""
+        print(f"失败记录: {failures} 条{suffix}")
     return 0
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="imgsearch",
-        description="本地以图搜图：CLIP 语义相似 + pHash 近似重复去重",
+        description="本地以图搜图：CLIP 语义相似 + dHash 近似重复去重",
     )
     parser.add_argument("--version", action="version", version=f"imgsearch {__version__}")
     subparsers = parser.add_subparsers(dest="command")
@@ -236,25 +291,33 @@ def _build_parser() -> argparse.ArgumentParser:
     download.add_argument("--model-dir", type=Path, help="模型存放目录")
 
     index = subparsers.add_parser("index", help="扫描图片文件夹，建立或增量更新索引")
-    index.add_argument("folder", type=Path, help="图片文件夹")
-    index.add_argument("-o", "--out", type=Path, help="索引目录（默认 indexes/<文件夹名>）")
+    index.add_argument(
+        "folders",
+        nargs="*",
+        type=Path,
+        help="图片文件夹，可传多个；省略时读取 .env 的 IMGSEARCH_IMAGE_DIRS",
+    )
+    index.add_argument(
+        "-o", "--out", type=Path,
+        help="索引目录（默认 .env 的 IMGSEARCH_INDEX_DIR，或 indexes/<目录名> / indexes/library）",
+    )
     index.add_argument("--rebuild", action="store_true", help="忽略旧索引，全量重建")
-    index.add_argument("--no-model", action="store_true", help="仅建 pHash 索引，不使用 CLIP")
-    index.add_argument("--batch", type=int, default=8, help="推理批大小（默认 8）")
-    index.add_argument("--checkpoint-every", type=int, default=1000, help="每处理 N 张落盘一次")
+    index.add_argument("--no-model", action="store_true", help="仅建 dHash 索引，不使用 CLIP")
+    index.add_argument("--batch", type=int, help="推理批大小（默认 8，可由 IMGSEARCH_BATCH 配置）")
+    index.add_argument("--checkpoint-every", type=int, default=1000, help="每处理 N 条变更落盘一次")
     index.add_argument("--checkpoint-seconds", type=float, default=120.0, help="落盘最小间隔秒数")
     index.add_argument("--threads", type=int, help="onnxruntime CPU 线程数")
     index.add_argument("--model-dir", type=Path, help="模型存放目录")
 
     search_parser = subparsers.add_parser("search", help="用一张图片搜索相似图片")
     search_parser.add_argument("query", type=Path, help="查询图片路径")
-    search_parser.add_argument("-i", "--index", type=Path, help="索引目录（默认上次索引）")
+    search_parser.add_argument("-i", "--index", type=Path, help="索引目录（默认 .env 或上次索引）")
     search_parser.add_argument("-k", "--top", type=int, default=12, help="返回结果数（默认 12）")
     search_parser.add_argument(
         "--mode",
         choices=["combined", "clip", "hash"],
         default="combined",
-        help="combined=CLIP+pHash 去重；clip=纯语义；hash=纯近似重复",
+        help="combined=CLIP+dHash 去重；clip=纯语义；hash=纯近似重复",
     )
     search_parser.add_argument("--max-distance", type=int, default=6, help="近似重复汉明距离阈值")
     search_parser.add_argument("--min-score", type=float, help="最低余弦相似度")
@@ -267,19 +330,21 @@ def _build_parser() -> argparse.ArgumentParser:
     search_parser.add_argument("--no-open", action="store_true", help="不自动打开报告")
 
     info = subparsers.add_parser("info", help="查看索引信息")
-    info.add_argument("-i", "--index", type=Path, help="索引目录（默认上次索引）")
+    info.add_argument("-i", "--index", type=Path, help="索引目录（默认 .env 或上次索引）")
     return parser
 
 
 def _print_hits(index: ImageIndex, hits: list, mode: str, elapsed: float) -> None:
-    print(f"索引: {index.root} ({index.count} 张)")
+    roots = ", ".join(str(root) for root in index.roots)
+    print(f"索引: {roots} ({index.image_count} 张唯一图片 / {index.count} 个路径)")
     print(f"模式: {MODE_LABELS.get(mode, mode)}  耗时: {elapsed:.2f}s")
     print("-" * 84)
     print(f"{'#':>3}  {'相似度':>7}  {'距离':>4}  {'重复':>4}  路径")
     for rank, hit in enumerate(hits, 1):
         score = f"{hit.score:.4f}" if hit.score is not None else "-"
         distance = str(hit.distance) if hit.distance is not None else "-"
-        print(f"{rank:>3}  {score:>7}  {distance:>4}  {hit.dup_count:>4}  {hit.rel}")
+        path = hit.rel if len(index.roots) == 1 else str(hit.path)
+        print(f"{rank:>3}  {score:>7}  {distance:>4}  {hit.dup_count:>4}  {path}")
     if not hits:
         print("(无匹配结果)")
 
@@ -287,8 +352,11 @@ def _print_hits(index: ImageIndex, hits: list, mode: str, elapsed: float) -> Non
 def _resolve_index_dir(value: Optional[Path]) -> Optional[Path]:
     if value is not None:
         return Path(value)
-    config = _read_config()
-    last = config.get("last_index")
+    configured = config.index_dir()
+    if configured is not None:
+        return configured
+    config_data = _read_config()
+    last = config_data.get("last_index")
     if last:
         return Path(last)
     print(
@@ -314,12 +382,12 @@ def _read_config() -> dict:
 def _save_last_index(index_dir: Optional[Path]) -> None:
     if index_dir is None:
         return
-    config = _read_config()
-    config["last_index"] = str(Path(index_dir).resolve())
+    config_data = _read_config()
+    config_data["last_index"] = str(Path(index_dir).resolve())
     try:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         CONFIG_PATH.write_text(
-            json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(config_data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
     except OSError as exc:
         print(f"提示: 无法保存上次索引路径: {exc}", file=sys.stderr)
