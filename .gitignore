@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 模型缓存（约 85MB，首次运行自动下载）
+models/
+
+# 生成的索引与 HTML 报告
+indexes/
+reports/
+
+# 本地测试数据
+test_img/
+picsum_images.zip
+
+# 系统/编辑器杂项
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
