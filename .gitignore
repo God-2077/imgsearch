@@ -22,6 +22,7 @@ reports/
 # 本地测试数据
 test_img/
 picsum_images.zip
+search_img/
 
 # 系统/编辑器杂项
 .DS_Store

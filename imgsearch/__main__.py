@@ -17,7 +17,7 @@ from . import __version__, config, decoder
 from .embedder import ClipEmbedder, dhash_image, ensure_model
 from .indexer import DHASH_ONLY, ImageIndex, build_index, count_failures
 from .report import MODE_LABELS, write_report
-from .searcher import search
+from .searcher import Hit, search
 
 CONFIG_PATH = Path.home() / ".imgsearch" / "config.json"
 
@@ -106,6 +106,8 @@ def _cmd_index(args: argparse.Namespace) -> int:
     )
     if stats.vector_backfilled:
         print(f"补算 CLIP 向量: {stats.vector_backfilled} 张唯一图片")
+    if stats.crop_backfilled:
+        print(f"已补齐局部匹配缩略图: {stats.crop_backfilled} 张唯一图片")
     if stats.vector_failed:
         print(
             f"警告: {stats.vector_failed} 张图片的 CLIP 推理失败，已保留 dHash，"
@@ -144,36 +146,6 @@ def _cmd_search(args: argparse.Namespace) -> int:
     query_key = index.locate(query_path)
     exclude_key = query_key if args.exclude_self else None
 
-    mode = args.mode
-    embedder: Optional[ClipEmbedder] = None
-    if mode in {"combined", "clip"}:
-        if index.dim == 0 or not bool(index.has_vector.any()):
-            if mode == "clip":
-                print("错误: 索引不含可用的 CLIP 向量，请重建索引或使用 --mode hash", file=sys.stderr)
-                return 2
-            print("提示: 索引不含可用的 CLIP 向量，自动切换为 hash 模式", file=sys.stderr)
-            mode = "hash"
-        else:
-            missing_vectors = index.image_count - int(index.has_vector.sum())
-            if missing_vectors:
-                print(
-                    f"提示: {missing_vectors} 张唯一图片缺少 CLIP 向量，已跳过；"
-                    "运行 index 可补算",
-                    file=sys.stderr,
-                )
-            try:
-                embedder = ClipEmbedder(
-                    model_dir=args.model_dir,
-                    threads=args.threads,
-                    log=lambda message: print(message, file=sys.stderr),
-                )
-            except Exception as exc:
-                if mode == "clip":
-                    print(f"错误: CLIP 模型不可用: {exc}", file=sys.stderr)
-                    return 2
-                print(f"提示: CLIP 模型不可用（{exc}），自动切换为 hash 模式", file=sys.stderr)
-                mode = "hash"
-
     try:
         image = decoder.load_image(query_path, max_side=640)
     except Exception as exc:
@@ -181,13 +153,56 @@ def _cmd_search(args: argparse.Namespace) -> int:
         return 2
 
     query_hash = dhash_image(image)
-    query_vec = embedder.embed_images([image])[0] if embedder is not None else None
+    query_vec = None
+    mode = args.mode
+    if mode == "combined" and index.crop_thumbnail_count < index.image_count:
+        print(
+            f"提示: 局部匹配缩略图已覆盖 {index.crop_thumbnail_count}/{index.image_count} 张图片。"
+            "运行 index --no-model 可补齐。",
+            file=sys.stderr,
+        )
+
+    if mode != "hash":
+        clip_error = None
+        vector_count = int(index.has_vector.sum())
+        if index.dim == 0 or vector_count == 0:
+            clip_error = "索引不含可用的 CLIP 向量"
+        else:
+            try:
+                embedder = ClipEmbedder(
+                    model_dir=args.model_dir,
+                    threads=args.threads,
+                    log=lambda message: print(message, file=sys.stderr),
+                )
+                query_vec = embedder.embed_images([image])[0]
+                if query_vec.size != index.dim:
+                    raise ValueError(f"查询向量维度 {query_vec.size} 与索引 {index.dim} 不一致")
+            except Exception as exc:
+                clip_error = f"CLIP 模型不可用（{exc}）"
+                query_vec = None
+
+        if clip_error:
+            if mode == "clip":
+                print(f"错误: {clip_error}。运行 index 补算或使用 --mode hash。", file=sys.stderr)
+                return 2
+            if index.crop_thumbnail_count:
+                print(f"提示: {clip_error}。使用局部匹配和 dHash 排序。", file=sys.stderr)
+            else:
+                mode = "hash"
+                print(f"提示: {clip_error}。自动切换为 hash 模式。", file=sys.stderr)
+        elif vector_count < index.image_count:
+            print(
+                f"提示: {index.image_count - vector_count} 张唯一图片缺少 CLIP 向量。"
+                "运行 index 可补算。",
+                file=sys.stderr,
+            )
 
     try:
         hits = search(
             index,
             query_vec=query_vec,
             query_hash=query_hash,
+            query_image=image if mode == "combined" else None,
             mode=mode,
             top_k=args.top,
             max_distance=args.max_distance,
@@ -213,6 +228,21 @@ def _cmd_search(args: argparse.Namespace) -> int:
         )
 
     if args.json:
+        results = []
+        for rank, hit in enumerate(hits, 1):
+            result = {
+                "rank": rank,
+                "path": str(hit.path),
+                "rel": hit.rel,
+                "score": None if hit.score is None else round(hit.score, 6),
+                "distance": hit.distance,
+                "dup_count": hit.dup_count,
+                "paths": [str(item) for item in hit.paths],
+                "dups": hit.dups,
+            }
+            if hit.crop_score is not None:
+                result["crop_score"] = round(hit.crop_score, 6)
+            results.append(result)
         payload = {
             "query": str(query_path.resolve()),
             "index": str(index.index_dir),
@@ -222,19 +252,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
             "count": index.count,
             "image_count": index.image_count,
             "elapsed_ms": round(elapsed * 1000, 2),
-            "results": [
-                {
-                    "rank": rank,
-                    "path": str(hit.path),
-                    "rel": hit.rel,
-                    "score": None if hit.score is None else round(hit.score, 6),
-                    "distance": hit.distance,
-                    "dup_count": hit.dup_count,
-                    "paths": [str(item) for item in hit.paths],
-                    "dups": hit.dups,
-                }
-                for rank, hit in enumerate(hits, 1)
-            ],
+            "results": results,
         }
         if report_path is not None:
             payload["report"] = str(report_path.resolve())
@@ -291,7 +309,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="imgsearch",
-        description="本地以图搜图：CLIP 语义相似 + dHash 近似重复去重",
+        description="本地以图搜图，支持裁剪图找原图、CLIP 语义检索和 dHash 去重",
     )
     parser.add_argument("--version", action="version", version=f"imgsearch {__version__}")
     subparsers = parser.add_subparsers(dest="command")
@@ -312,7 +330,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="索引目录（默认 .env 的 IMGSEARCH_INDEX_DIR，或 indexes/<目录名> / indexes/library）",
     )
     index.add_argument("--rebuild", action="store_true", help="忽略旧索引，全量重建")
-    index.add_argument("--no-model", action="store_true", help="仅建 dHash 索引，不使用 CLIP")
+    index.add_argument(
+        "--no-model", action="store_true",
+        help="更新 dHash 和局部匹配缩略图，保留已有 CLIP 向量",
+    )
     index.add_argument("--batch", type=int, help="推理批大小（默认 8，可由 IMGSEARCH_BATCH 配置）")
     index.add_argument("--checkpoint-every", type=int, default=1000, help="每处理 N 条变更落盘一次")
     index.add_argument("--checkpoint-seconds", type=float, default=120.0, help="落盘最小间隔秒数")
@@ -327,7 +348,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "也可在 .env 设置 IMGSEARCH_EXCLUDE_DIRS",
     )
 
-    search_parser = subparsers.add_parser("search", help="用一张图片搜索相似图片")
+    search_parser = subparsers.add_parser(
+        "search", help="用一张图片搜索原图和相似图片",
+        epilog="局部匹配耗时随图库增大。旧索引可运行 index --no-model 补算缩略图。",
+    )
     search_parser.add_argument("query", type=Path, help="查询图片路径")
     search_parser.add_argument("-i", "--index", type=Path, help="索引目录（默认 .env 或上次索引）")
     search_parser.add_argument("-k", "--top", type=int, default=12, help="返回结果数（默认 12）")
@@ -335,10 +359,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=["combined", "clip", "hash"],
         default="combined",
-        help="combined=CLIP+dHash 去重；clip=纯语义；hash=纯近似重复",
+        help="combined=优先找回裁剪原图（默认），clip=纯 CLIP 语义，hash=整图近似重复",
     )
     search_parser.add_argument("--max-distance", type=int, default=6, help="近似重复汉明距离阈值")
-    search_parser.add_argument("--min-score", type=float, help="最低余弦相似度")
+    search_parser.add_argument("--min-score", type=float, help="最低 CLIP 余弦相似度")
     search_parser.add_argument("--exclude-self", action="store_true", help="排除查询图片自身")
     search_parser.add_argument("--threads", type=int, help="onnxruntime CPU 线程数")
     search_parser.add_argument("--model-dir", type=Path, help="模型存放目录")
@@ -352,7 +376,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _print_hits(index: ImageIndex, hits: list, mode: str, elapsed: float) -> None:
+def _print_hits(index: ImageIndex, hits: list[Hit], mode: str, elapsed: float) -> None:
     roots = ", ".join(str(root) for root in index.roots)
     print(f"索引: {roots} ({index.image_count} 张唯一图片 / {index.count} 个路径)")
     print(f"模式: {MODE_LABELS.get(mode, mode)}  耗时: {elapsed:.2f}s")
@@ -362,7 +386,8 @@ def _print_hits(index: ImageIndex, hits: list, mode: str, elapsed: float) -> Non
         score = f"{hit.score:.4f}" if hit.score is not None else "-"
         distance = str(hit.distance) if hit.distance is not None else "-"
         path = hit.rel if len(index.roots) == 1 else str(hit.path)
-        print(f"{rank:>3}  {score:>7}  {distance:>4}  {hit.dup_count:>4}  {path}")
+        crop_label = f"  [局部匹配 {hit.crop_score:.4f}]" if hit.crop_score is not None else ""
+        print(f"{rank:>3}  {score:>7}  {distance:>4}  {hit.dup_count:>4}  {path}{crop_label}")
     if not hits:
         print("(无匹配结果)")
 

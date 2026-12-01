@@ -9,14 +9,16 @@ import os
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 import numpy as np
 from PIL import Image
 
 from . import decoder
+from .crop import THUMBNAIL_SIDE, make_thumbnail
 from .embedder import ClipEmbedder, dhash_image
 
 INDEX_VERSION = 2
@@ -41,6 +43,12 @@ CREATE TABLE IF NOT EXISTS images (
     dim INTEGER NOT NULL DEFAULT 0,
     embedder TEXT,
     created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS crop_thumbnails (
+    content_hash TEXT PRIMARY KEY REFERENCES images(content_hash) ON DELETE CASCADE,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    pixels BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS paths (
     root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
@@ -81,6 +89,7 @@ class BuildStats:
     dim: int = 0
     roots: list[Path] = field(default_factory=list)
     exclude_dirs: list[str] = field(default_factory=list)
+    crop_backfilled: int = 0
 
 
 @dataclass
@@ -104,6 +113,7 @@ class ImageIndex:
     meta: dict[str, str] = field(default_factory=dict)
     root_ids: list[int] = field(default_factory=list)
     paths_by_image: list[list[int]] = field(default_factory=list)
+    crop_thumbnail_count: int = 0
 
     def __post_init__(self) -> None:
         if not self.root_ids:
@@ -159,6 +169,26 @@ class ImageIndex:
             groups[ref.image].append(index)
         return groups
 
+    def iter_crop_thumbnails(
+        self, eligible: np.ndarray
+    ) -> Iterator[tuple[int, np.ndarray]]:
+        if not self.crop_thumbnail_count:
+            return
+        positions = {self.image_hashes[pos]: int(pos) for pos in np.flatnonzero(eligible)}
+        uri = (self.index_dir / INDEX_DB).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            for content_hash, width, height, pixels in conn.execute(
+                "SELECT content_hash, width, height, pixels FROM crop_thumbnails"
+            ):
+                pos = positions.get(content_hash)
+                if pos is None:
+                    continue
+                if not (0 < width <= THUMBNAIL_SIDE and 0 < height <= THUMBNAIL_SIDE):
+                    continue
+                if len(pixels) != width * height:
+                    continue
+                yield pos, np.frombuffer(pixels, dtype=np.uint8).reshape(height, width)
+
     def locate(self, path: Path) -> Optional[tuple[int, str]]:
         """Return ``(root_id, rel)`` when *path* belongs to one of the roots."""
         try:
@@ -198,6 +228,14 @@ class ImageIndex:
                     raise RuntimeError(
                         f"索引版本不兼容: {version} != {INDEX_VERSION}，请重新运行 index --rebuild"
                     )
+
+                crop_thumbnail_count = 0
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'crop_thumbnails'"
+                ).fetchone():
+                    crop_thumbnail_count = conn.execute(
+                        "SELECT COUNT(*) FROM crop_thumbnails"
+                    ).fetchone()[0]
 
                 root_rows = conn.execute(
                     "SELECT id, path FROM roots ORDER BY id"
@@ -263,6 +301,7 @@ class ImageIndex:
             paths=paths,
             meta=meta,
             root_ids=root_ids,
+            crop_thumbnail_count=crop_thumbnail_count,
         )
 
 
@@ -599,6 +638,7 @@ def build_index(
                 "SELECT content_hash, dhash, (vector IS NOT NULL) FROM images"
             )
         }
+        thumb_hashes = {row[0] for row in conn.execute("SELECT content_hash FROM crop_thumbnails")}
         missing_vectors = conn.execute(
             "SELECT COUNT(*) FROM images i WHERE i.vector IS NULL "
             "AND EXISTS (SELECT 1 FROM paths p WHERE p.content_hash = i.content_hash)"
@@ -611,6 +651,7 @@ def build_index(
         failed_paths = 0
         vector_failed = 0
         vector_backfilled = 0
+        crop_backfilled = 0
         batch: list[_DecodedUnit] = []
         last_save = time.monotonic()
         last_progress = 0.0
@@ -645,6 +686,20 @@ def build_index(
                 changes = 0
                 last_save = now
 
+        def store_thumbnail(content_hash: str, image: Image.Image) -> None:
+            nonlocal changes, crop_backfilled
+            if content_hash in thumb_hashes:
+                return
+            thumb = make_thumbnail(image)
+            conn.execute(
+                "INSERT INTO crop_thumbnails(content_hash, width, height, pixels) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(content_hash) DO NOTHING",
+                (content_hash, thumb.width, thumb.height, thumb.tobytes()),
+            )
+            thumb_hashes.add(content_hash)
+            changes += 1
+            crop_backfilled += int(content_hash in existing_images)
+
         def flush_batch() -> None:
             nonlocal changes, processed, added_images, linked_paths, vector_failed
             if not batch:
@@ -672,6 +727,7 @@ def build_index(
                     vector,
                     embedder_name if vector is not None else None,
                 )
+                store_thumbnail(unit.content_hash, unit.image)
                 for item in unit.paths:
                     _upsert_path(conn, item)
                     processed += 1
@@ -849,6 +905,7 @@ def build_index(
                         continue
                     images.append(image)
                     metas.append((content_hash, root_id, rel, path))
+                    store_thumbnail(content_hash, image)
                 if not images:
                     maybe_checkpoint()
                     continue
@@ -886,7 +943,7 @@ def build_index(
                 sys.stdout.write("\r" + " " * 82 + "\r")
                 sys.stdout.flush()
 
-        # Phase 5: drop stale paths/roots, prune orphan images, finalize meta.
+        # Phase 5: drop stale paths/roots and prune orphan images.
         if configured_ids:
             placeholders = ",".join("?" for _ in configured_ids)
             conn.execute(
@@ -907,6 +964,31 @@ def build_index(
             "DELETE FROM images WHERE NOT EXISTS "
             "(SELECT 1 FROM paths p WHERE p.content_hash = images.content_hash)"
         )
+
+        # Phase 6: backfill thumbnails without touching existing hashes or vectors.
+        thumbnail_paths: dict[str, list[tuple[int, str, int, int]]] = {}
+        for content_hash, root_id, rel, size, mtime_ns in conn.execute(
+            "SELECT p.content_hash, p.root_id, p.rel, p.size, p.mtime_ns "
+            "FROM paths p LEFT JOIN crop_thumbnails t ON t.content_hash = p.content_hash "
+            "WHERE t.content_hash IS NULL ORDER BY p.root_id, p.rel"
+        ):
+            thumbnail_paths.setdefault(content_hash, []).append((root_id, rel, size, mtime_ns))
+        if thumbnail_paths:
+            log(f"补算局部匹配缩略图: {len(thumbnail_paths)} 张唯一图片")
+        for content_hash, copies in thumbnail_paths.items():
+            for root_id, rel, size, mtime_ns in copies:
+                path = root_paths[root_id] / rel.replace("/", os.sep)
+                try:
+                    stat = path.stat()
+                    if (stat.st_size, stat.st_mtime_ns) != (size, mtime_ns):
+                        continue
+                    image = decoder.load_image(path, max_side=THUMBNAIL_SIDE)
+                except (OSError, RuntimeError):
+                    continue
+                store_thumbnail(content_hash, image)
+                maybe_checkpoint()
+                break
+
         _set_meta(conn, "created", created)
         _set_meta(conn, "updated", _now_iso())
         _set_meta(conn, "version", str(INDEX_VERSION))
@@ -946,6 +1028,7 @@ def build_index(
             dim=dim,
             roots=roots,
             exclude_dirs=exclude_rules,
+            crop_backfilled=crop_backfilled,
         )
         return stats
     finally:

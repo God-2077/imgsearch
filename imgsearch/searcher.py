@@ -1,13 +1,18 @@
-"""Vector search with dHash near-duplicate grouping."""
+"""Crop verification, vector search and dHash near-duplicate grouping."""
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
+from PIL import Image
 
+from . import decoder
+from .crop import VERIFY_SIDE, CropCandidate, CropMatch, locate_crops, verify_crop
 from .indexer import ImageIndex
 
 
@@ -21,6 +26,11 @@ class Hit:
     dup_count: int = 1
     paths: list[Path] = field(default_factory=list)
     dups: list[str] = field(default_factory=list)
+    crop_score: Optional[float] = None
+
+
+# Each verified match also records the copy that was successfully opened.
+VerifiedCrops = dict[int, tuple[CropMatch, int]]
 
 
 def popcount(array: np.ndarray) -> np.ndarray:
@@ -41,6 +51,7 @@ def search(
     *,
     query_vec: Optional[np.ndarray] = None,
     query_hash: Optional[int] = None,
+    query_image: Optional[Image.Image] = None,
     mode: str = "combined",
     top_k: int = 12,
     max_distance: int = 6,
@@ -49,7 +60,7 @@ def search(
 ) -> list[Hit]:
     if mode not in {"combined", "clip", "hash"}:
         raise ValueError(f"未知检索模式: {mode}")
-    if index.image_count == 0:
+    if index.image_count == 0 or top_k <= 0:
         return []
     if query_hash is None:
         raise ValueError("缺少查询图片哈希")
@@ -75,22 +86,22 @@ def search(
             max_distance,
         )
 
-    if query_vec is None or index.dim == 0:
-        raise ValueError("该索引没有 CLIP 向量，请改用 --mode hash 或运行 index 补算")
-
-    query = np.asarray(query_vec, dtype=np.float32).reshape(-1)
-    if query.shape[0] != index.dim:
-        raise ValueError(f"查询向量维度 {query.shape[0]} 与索引 {index.dim} 不一致")
-    scores = index.vectors @ query
-
     usable = eligible & index.has_vector
-    if not usable.any():
-        raise ValueError(
-            "索引中没有可用的 CLIP 向量，请运行 index（不加 --no-model）补算，"
-            "或使用 --mode hash"
-        )
+    scores = None
+    if query_vec is not None and index.dim:
+        query = np.asarray(query_vec, dtype=np.float32).reshape(-1)
+        if query.shape[0] != index.dim:
+            raise ValueError(f"查询向量维度 {query.shape[0]} 与索引 {index.dim} 不一致")
+        scores = index.vectors @ query
 
     if mode == "clip":
+        if query_vec is None or index.dim == 0:
+            raise ValueError("该索引没有 CLIP 向量，请改用 --mode hash 或运行 index 补算")
+        if not usable.any():
+            raise ValueError(
+                "索引中没有可用的 CLIP 向量，请运行 index（不加 --no-model）补算，"
+                "或使用 --mode hash"
+            )
         usable_positions = np.nonzero(usable)[0]
         pool = len(usable_positions) if min_score is not None else max(top_k * 2, 32)
         order = _rank_scores(scores, usable_positions, pool)
@@ -108,16 +119,65 @@ def search(
                 break
         return hits
 
+    crop_matches: VerifiedCrops = {}
+    if query_image is not None and index.crop_thumbnail_count:
+        crop_eligible = eligible
+        if scores is not None and min_score is not None:
+            crop_eligible = usable & np.isfinite(scores) & (scores >= min_score)
+        if crop_eligible.any():
+            crop_matches = _verify_crops(index, query_image, crop_eligible, paths_by_image)
+
+    if scores is None or (min_score is None and not usable.any()):
+        return _search_hash(
+            index, distances, eligible, paths_by_image, top_k, max_distance, crop_matches
+        )
+
     groups = _semantic_groups(
-        index, scores, usable, top_k, max_distance
+        index, scores, usable & np.isfinite(scores), top_k, max_distance, crop_matches
     )
     hits = _groups_to_hits(
-        index, groups, scores, distances, paths_by_image, mode="combined"
+        index, groups, scores, distances, paths_by_image, crop_matches
     )
-    hits = [hit for hit in hits if hit.score is not None and np.isfinite(hit.score)]
     if min_score is not None:
-        hits = [hit for hit in hits if hit.score >= min_score]
+        hits = [hit for hit in hits if hit.score is not None and hit.score >= min_score]
     return hits[:top_k]
+
+
+def _verify_crops(
+    index: ImageIndex,
+    query: Image.Image,
+    eligible: np.ndarray,
+    paths_by_image: list[list[int]],
+) -> VerifiedCrops:
+    candidates = locate_crops(query, index.iter_crop_thumbnails(eligible))
+    if not candidates:
+        return {}
+
+    def check(candidate: CropCandidate) -> Optional[tuple[int, tuple[CropMatch, int]]]:
+        for ref_index in paths_by_image[candidate.position]:
+            ref = index.paths[ref_index]
+            path = index.rel_path(ref)
+            try:
+                stat = path.stat()
+                if (stat.st_size, stat.st_mtime_ns) != (ref.size, ref.mtime_ns):
+                    continue
+                image = decoder.load_image(path, max_side=VERIFY_SIDE)
+            except (OSError, RuntimeError):
+                continue
+            match = verify_crop(query, image, candidate)
+            if match is not None:
+                return candidate.position, (match, ref_index)
+            break
+        return None
+
+    def rank(item: tuple[int, tuple[CropMatch, int]]) -> tuple[float, float, int]:
+        position, (match, _) = item
+        return -match.score, match.rgb_error, position
+
+    workers = min(len(candidates), os.cpu_count() or 1, 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        matches = [result for result in pool.map(check, candidates) if result is not None]
+    return dict(sorted(matches, key=rank))
 
 
 def _rank_scores(
@@ -142,13 +202,17 @@ def _semantic_groups(
     usable: np.ndarray,
     top_k: int,
     max_distance: int,
+    crop_matches: VerifiedCrops,
 ) -> list[dict]:
+    preferred = np.fromiter(crop_matches, dtype=np.int64)
     candidates_all = np.nonzero(usable)[0]
+    if len(preferred):
+        candidates_all = candidates_all[~np.isin(candidates_all, preferred)]
     count = len(candidates_all)
     pool = min(count, max(top_k * 8, 64))
     while True:
         candidates = _rank_scores(scores, candidates_all, pool)
-        groups = _cluster(index.dhashes, candidates, max_distance)
+        groups = _cluster(index.dhashes, np.concatenate((preferred, candidates)), max_distance)
         if len(groups) >= top_k or pool >= count:
             return groups
         pool = min(count, pool * 2)
@@ -161,6 +225,7 @@ def _search_hash(
     paths_by_image: list[list[int]],
     top_k: int,
     max_distance: int,
+    crop_matches: Optional[VerifiedCrops] = None,
 ) -> list[Hit]:
     candidates = np.nonzero(eligible)[0]
     if len(candidates) == 0:
@@ -168,6 +233,9 @@ def _search_hash(
     order = candidates[
         np.lexsort((candidates, distances[candidates]))
     ]
+    if crop_matches:
+        preferred = np.fromiter(crop_matches, dtype=np.int64)
+        order = np.concatenate((preferred, order[~np.isin(order, preferred)]))
     pool = min(len(order), max(top_k * 8, 64))
     while True:
         groups = _cluster(index.dhashes, order[:pool], max_distance)
@@ -181,7 +249,7 @@ def _search_hash(
         None,
         distances,
         paths_by_image,
-        mode="hash",
+        crop_matches,
     )
 
 
@@ -232,21 +300,20 @@ def _groups_to_hits(
     scores: Optional[np.ndarray],
     distances: np.ndarray,
     paths_by_image: list[list[int]],
-    *,
-    mode: str,
+    crop_matches: Optional[VerifiedCrops] = None,
 ) -> list[Hit]:
     hits: list[Hit] = []
     for group in groups:
         members = group["members"]
-        if mode == "hash":
-            best = min(members, key=lambda pos: int(distances[pos]))
-        else:
-            assert scores is not None
-            best = max(members, key=lambda pos: float(scores[pos]))
-
+        # Members are added in ranking order, with verified images first.
+        best = members[0]
         ref_indexes = paths_by_image[best]
         if not ref_indexes:
             continue
+        crop_match = crop_matches.get(best) if crop_matches else None
+        if crop_match is not None:
+            _, verified_ref = crop_match
+            ref_indexes = [verified_ref, *(ref for ref in ref_indexes if ref != verified_ref)]
         primary = index.paths[ref_indexes[0]]
         copies = [index.rel_path(index.paths[ref]) for ref in ref_indexes]
         near: list[str] = []
@@ -259,7 +326,9 @@ def _groups_to_hits(
                 if len(near) < 20:
                     near.append(index.display(index.paths[ref]))
 
-        score = float(scores[best]) if scores is not None else None
+        score = None
+        if scores is not None and index.has_vector[best] and np.isfinite(scores[best]):
+            score = float(scores[best])
         distance = int(min(int(distances[pos]) for pos in members))
         hits.append(
             Hit(
@@ -271,6 +340,7 @@ def _groups_to_hits(
                 dup_count=len(copies) + near_count,
                 paths=copies,
                 dups=near,
+                crop_score=crop_match[0].score if crop_match is not None else None,
             )
         )
     return hits

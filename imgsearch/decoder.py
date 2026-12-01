@@ -63,11 +63,9 @@ def _load_with_pillow(path: Path) -> Image.Image:
             im.draft("RGB", (512, 512))
         except Exception:
             pass
-        im = ImageOps.exif_transpose(im)
-        if im.mode != "RGB":
-            im = im.convert("RGB")
-        im.load()
-        return im.copy()
+        # exif_transpose returns a loaded image detached from the open file.
+        oriented = ImageOps.exif_transpose(im)
+        return oriented if oriented.mode == "RGB" else oriented.convert("RGB")
 
 
 def _load_with_ffmpeg(path: Path, exe: str) -> Image.Image:

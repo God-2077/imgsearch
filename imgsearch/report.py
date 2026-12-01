@@ -12,7 +12,7 @@ from . import decoder
 from .searcher import Hit
 
 MODE_LABELS = {
-    "combined": "CLIP 语义 + dHash 去重",
+    "combined": "局部匹配 + CLIP 语义 + dHash 去重",
     "clip": "CLIP 语义",
     "hash": "dHash 近似重复",
 }
@@ -80,7 +80,7 @@ def write_report(
         if query_thumb
         else '<div style="width:132px;height:132px;border-radius:14px;background:#171a21"></div>'
     )
-    cards = "".join(_card_html(rank, hit, mode) for rank, hit in enumerate(hits, 1))
+    cards = "".join(_card_html(rank, hit) for rank, hit in enumerate(hits, 1))
     if not cards:
         cards = '<div class="empty">没有找到匹配结果。</div>'
 
@@ -108,7 +108,7 @@ def write_report(
     return out_path
 
 
-def _card_html(rank: int, hit: Hit, mode: str) -> str:
+def _card_html(rank: int, hit: Hit) -> str:
     thumb = _thumb_uri_any(hit.paths or [hit.path], 260)
     image = (
         f'<img src="{thumb}" alt="" loading="lazy">'
@@ -125,7 +125,7 @@ def _card_html(rank: int, hit: Hit, mode: str) -> str:
     except ValueError:
         uri = ""
 
-    if mode == "hash" and hit.distance is not None:
+    if hit.score is None and hit.distance is not None:
         bar = max(0.0, min(1.0, 1.0 - hit.distance / 64.0))
         metric = f"距离 <b>{hit.distance}</b>/64"
     else:
@@ -138,6 +138,9 @@ def _card_html(rank: int, hit: Hit, mode: str) -> str:
     exact_copies = max(1, len(hit.paths))
     near_dups = max(0, hit.dup_count - exact_copies)
     badges: list[str] = []
+    if hit.crop_score is not None:
+        bar = hit.crop_score
+        badges.append(f'<span class="badge copy">局部匹配 {hit.crop_score:.4f}</span>')
     if exact_copies > 1:
         badges.append(f'<span class="badge copy">同图副本 ×{exact_copies}</span>')
     if near_dups:

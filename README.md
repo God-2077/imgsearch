@@ -1,10 +1,10 @@
-# imgsearch — 本地以图搜图（CLIP 语义 + dHash 去重）
+# imgsearch — 本地找原图与相似图片
 
-纯 CPU、可离线运行的本地图片相似搜索工具：
+在本地图库中用裁剪图找原图，或按画面内容找相似图片。支持纯 CPU 离线运行。
 
 - 通过 `.env` 配置**一个或多个图片文件夹**，统一建立一个图库。
-- 以文件内容 **SHA-256** 作为图片唯一身份，同一内容只计算一次 CLIP 和 dHash；
-  多个文件路径引用同一张图片。
+- 以文件内容 **SHA-256** 标识唯一图片。同内容副本共享缩略图、CLIP 向量和 dHash。
+- 默认在图库中定位裁剪区域，对齐像素后将通过验证的原图排在前面。
 - **CLIP ViT-B/32（int8 ONNX）** 提供语义相似度；**64 位 dHash** 聚合同图副本和近似重复图片。
 - 索引保存为 SQLite 数据库，支持中断续建、增量更新、跨目录去重。
 - 内置 HTML 结果页（缩略图 + 分数 + 副本/重复合并），点击可打开原图。
@@ -25,8 +25,8 @@ CLIP int8 模型到 `models/clip-vit-base-patch32/`，之后完全离线。
 python -m imgsearch download
 ```
 
-> 若无法联网：用 `index --no-model` / `search --mode hash` 使用纯 dHash 模式，
-> 只找同图和近似重复，不做语义搜索。
+> 首次离线建库时运行 `python -m imgsearch index --no-model`。默认搜索仍会验证局部匹配，
+> 然后按 dHash 补足结果。
 
 ## 快速开始
 
@@ -140,11 +140,11 @@ python -m imgsearch index [图片文件夹 ...] [-o 索引目录] [--rebuild] [-
 - `--exclude-dir` 可重复，和 `.env` 的 `IMGSEARCH_EXCLUDE_DIRS` 合并生效；
   即使显式传了图片目录，配置中的排除规则仍然有效。通配符需要加引号，避免被 shell 展开。
 - 按 `大小 + 修改时间` 复用旧记录；新增/修改文件先算内容 SHA-256。
-- **数据库已有相同 SHA-256 时，只新增路径引用，不打开图片、不计算 dHash、不跑 CLIP。**
+- 数据库已有相同 SHA-256 和所需索引数据时，只新增路径引用。
 - 本次扫描内的重复文件也只解码/推理一次。
 - 每批自动提交；中断后再次执行同一命令会从断点继续。
 - `--rebuild` 清空数据库全量重建。
-- `--no-model` 只给新图片建 dHash；已有 CLIP 向量会保留，之后不加该参数运行会自动补算。
+- `--no-model` 建立 dHash 并补齐局部匹配缩略图，保留已有 CLIP 向量。之后运行 `index` 可补算缺失的 CLIP 向量。
 - 损坏或无法解码的文件记录到数据库 `failures` 表，并导出 `failures.json`；
   不影响其他图片，`info` 可查看数量。
 - 搜索、索引过程中会把重复命中数量打印出来，便于确认优化是否生效。
@@ -157,15 +157,29 @@ python -m imgsearch search <查询图片> [-i 索引目录] [-k 12]
     [--exclude-self] [--json] [--report 路径] [--no-report] [--no-open]
 ```
 
-- `combined`（默认）：CLIP 余弦排序，再用 dHash 汉明距离聚合近似重复。
-- `clip`：纯语义相似。
-- `hash`：纯 dHash 检索，无需模型，适合找原图、压缩件、缩略图、轻微改色。
+- `combined`（默认）优先显示标有「局部匹配」的结果，再按 CLIP 余弦相似度补足。CLIP 不可用时按 dHash 距离补足。
+- `clip` 按 CLIP 余弦相似度快速检索相似画面。
+- `hash` 按整图 dHash 距离快速检索压缩件、缩略图等近似重复图。
+- `--min-score` 按 CLIP 余弦相似度筛选。CLIP 可用时也筛选局部匹配结果。
 - 结果按**唯一内容**聚合：同一文件的多个副本显示为一张卡片，并列出所有路径。
 - dHash 聚类合并的近似图片显示为「近似重复」，仍只占一个结果位。
 - 查询图本身在索引中时默认会命中自身，用 `--exclude-self` 排除（只排除该路径；
   如果同一内容还有别的副本，副本仍会出现）。
-- `--json` 输出机器可读结果（模型下载/警告走 stderr，不污染 JSON）。每条结果包含
-  `path`（代表路径）、`paths`（全部同内容副本）、`dups`（近似重复路径）和 `dup_count`。
+- `--json` 每条结果包含 `path`（代表路径）、`paths`（全部同内容副本）、`dups`（近似重复路径）和 `dup_count`。
+  `score` 是 CLIP 余弦相似度。通过局部验证的结果还包含 `crop_score`，表示对齐区域的灰度相关系数。
+
+#### 为旧 SQLite 索引补齐缩略图
+
+旧的 `index.db` 可以直接搜索。启用局部匹配时，从项目目录运行下面的命令，沿用已有图库的图片目录和索引目录：
+
+```bash
+python -m imgsearch index --no-model
+```
+
+如果原来通过命令行指定图库，补算时传入相同的图片目录和 `-o` 参数。成功后终端会显示「已补齐局部匹配缩略图」。
+补算按唯一内容保存缩略图，保留已计算的 CLIP 向量；中断后可运行同一命令继续。
+
+局部匹配会扫描全库的索引缩略图，耗时随图库大小增长。裁剪区域在缩略图上过小或缺乏纹理时，结果仍由 CLIP 或 dHash 补足。
 
 ### info / download
 
@@ -181,6 +195,8 @@ python -m imgsearch download --force          # 校验/重新下载模型
 ```text
 roots    (id, path)                         图片根目录
 images   (content_hash, dhash, vector, ...) 唯一图片：SHA-256 主键，向量/dHash 只存一份
+crop_thumbnails (content_hash, width, height, pixels)
+                                            最长边至多 64 像素的灰度缩略图
 paths    (root_id, rel, size, mtime_ns, content_hash)
                                             文件路径，引用 images
 failures (root_id, rel, error, updated_at)  无法读取/解码的文件
@@ -190,7 +206,7 @@ meta     (key, value)                       版本、模型、时间等
 索引结束时会把失败明细导出为 `failures.json`，方便直接查看。
 
 - `content_hash` 是**文件字节的 SHA-256**，用于跨路径、跨目录去重。
-- `dhash` 是 64 位感知哈希，只用于搜索时的近似重复聚类；不同压缩/尺寸的同图会得到不同
+- `dhash` 是 64 位感知哈希，用于整图近似检索和重复聚类。不同压缩/尺寸的同图会得到不同
   SHA-256，但 dHash 通常仍能聚合。
 - 删除文件只删除 `paths` 记录；没有任何路径引用的 `images` 记录会在索引结束时清理。
 
@@ -200,8 +216,8 @@ meta     (key, value)                       版本、模型、时间等
 2. **向量化**：新图片解码为 RGB，CLIP 标准预处理（短边缩放 + 中心裁剪 224×224 +
    归一化），经 ONNX vision encoder 得到 512 维向量，L2 归一化后存入 `images.vector`。
 3. **索引**：SQLite 事务分批提交；写入采用 `meta` + 表结构，天然支持断点续建。
-4. **查询**：按唯一图片计算 `vectors @ query` 余弦相似度，取候选池后按 dHash 汉明距离
-   ≤ 阈值聚簇，每个簇保留分数最高的图片，并合并同内容副本和近似重复路径。
+4. **查询**：在灰度缩略图上多尺度定位裁剪区域，在候选图上对齐并比较灰度结构和 RGB 像素。
+   将通过验证的结果排在前面，再按检索模式补足结果，并按 dHash 汉明距离合并近似重复。
 5. **报告**：缩略图以 base64 内嵌到单个 HTML 文件，不依赖服务器或网络。
 
 ## 性能参考
@@ -253,8 +269,9 @@ imgsearch/
   config.py     .env 与多目录配置
   embedder.py   CLIP ONNX 嵌入、dHash、模型下载（hf-mirror 优先）
   decoder.py    Pillow 解码 + ffmpeg 回退
+  crop.py       裁剪区域定位与像素验证
   indexer.py    SQLite 图库、内容 hash 去重、增量/断点建库
-  searcher.py   余弦检索、dHash 聚簇合并、路径引用
+  searcher.py   局部匹配与余弦排序、dHash 聚簇合并
   report.py     自包含 HTML 结果页
 requirements.txt
 .env.example     配置示例
